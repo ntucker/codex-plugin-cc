@@ -8,8 +8,13 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { clearBrokerSession, loadBrokerSession, teardownBrokerSession } from "./lib/broker-lifecycle.mjs";
+import { terminateProcessTree } from "./lib/process.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const SHUTDOWN_DEADLINE_MS = 5000;
+const STARTUP_DEADLINE_MS = 60 * 1000;
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -65,7 +70,10 @@ async function main() {
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
   writePidFile(pidFile);
 
+  // The spawner kills a slow start, but it may itself be gone by then.
+  const startupDeadline = setTimeout(() => terminateProcessTree(process.pid), STARTUP_DEADLINE_MS);
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+  clearTimeout(startupDeadline);
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
@@ -99,24 +107,60 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
-    for (const socket of sockets) {
-      socket.end();
+  // SessionEnd never fires for a killed session or another workspace, so the broker
+  // also exits on its own once nobody has been connected for a while.
+  const idleTimeoutMs = Number(process.env.CODEX_COMPANION_BROKER_IDLE_MS) || DEFAULT_IDLE_TIMEOUT_MS;
+  let idleTimer = null;
+  let shutdownPromise = null;
+
+  function armIdleTimer() {
+    clearTimeout(idleTimer);
+    if (sockets.size === 0 && !shutdownPromise) {
+      idleTimer = setTimeout(async () => {
+        await shutdown(server);
+        process.exit(0);
+      }, idleTimeoutMs);
     }
-    await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
+  }
+
+  function removeOwnFiles() {
+    if (loadBrokerSession(cwd)?.endpoint === endpoint) {
+      clearBrokerSession(cwd);
     }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
-    }
+    // Only a session directory made by createBrokerSessionDir holds our log.
+    const sessionDir = pidFile ? path.dirname(pidFile) : null;
+    const ownsDir = sessionDir && path.basename(sessionDir).startsWith("cxc-");
+    teardownBrokerSession({ endpoint, pidFile, logFile: ownsDir ? path.join(sessionDir, "broker.log") : null, sessionDir });
+  }
+
+  function shutdown(server) {
+    shutdownPromise ??= (async () => {
+      clearTimeout(idleTimer);
+      const deadline = setTimeout(() => {
+        try {
+          terminateProcessTree(appClient.proc?.pid ?? Number.NaN);
+        } finally {
+          process.exit(1);
+        }
+      }, SHUTDOWN_DEADLINE_MS);
+      // Stop accepting first, so no client can connect to a broker that is exiting.
+      const closed = new Promise((resolve) => server.close(resolve));
+      for (const socket of sockets) {
+        socket.end();
+      }
+      await appClient.close().catch(() => {});
+      await closed;
+      removeOwnFiles();
+      clearTimeout(deadline);
+    })();
+    return shutdownPromise;
   }
 
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
+    clearTimeout(idleTimer);
     socket.setEncoding("utf8");
     let buffer = "";
 
@@ -225,11 +269,13 @@ async function main() {
     socket.on("close", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      armIdleTimer();
     });
 
     socket.on("error", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      armIdleTimer();
     });
   });
 
@@ -243,7 +289,14 @@ async function main() {
     process.exit(0);
   });
 
-  server.listen(listenTarget.path);
+  server.listen(listenTarget.path, armIdleTimer);
+
+  // A broker whose app-server died would accept requests it can never answer.
+  // Not exitPromise: that also resolves on one unparseable line from a live app-server.
+  appClient.proc.once("exit", async () => {
+    await shutdown(server);
+    process.exit(0);
+  });
 }
 
 main().catch((error) => {

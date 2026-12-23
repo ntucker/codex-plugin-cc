@@ -36,7 +36,15 @@ function appendEnvVar(name, value) {
   if (!process.env.CLAUDE_ENV_FILE || value == null || value === "") {
     return;
   }
-  fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
+  // SessionStart also runs on resume and compaction. Append only when the value in
+  // effect differs, so the file stays small. Never rewrite it: other hooks share it.
+  const line = `export ${name}=${shellEscape(value)}`;
+  const existing = fs.existsSync(process.env.CLAUDE_ENV_FILE) ? fs.readFileSync(process.env.CLAUDE_ENV_FILE, "utf8") : "";
+  if (existing.split(/\r?\n/).findLast((entry) => entry.startsWith(`export ${name}=`)) === line) {
+    return;
+  }
+  const separator = existing && !existing.endsWith("\n") ? "\n" : "";
+  fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `${separator}${line}\n`, "utf8");
 }
 
 function cleanupSessionJobs(cwd, sessionId) {
@@ -97,9 +105,7 @@ async function handleSessionEnd(input) {
   const sessionDir = brokerSession?.sessionDir ?? null;
   const pid = brokerSession?.pid ?? null;
 
-  if (brokerEndpoint) {
-    await sendBrokerShutdown(brokerEndpoint);
-  }
+  const shutdownResult = brokerEndpoint ? await sendBrokerShutdown(brokerEndpoint) : null;
 
   cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
   teardownBrokerSession({
@@ -108,7 +114,9 @@ async function handleSessionEnd(input) {
     logFile,
     sessionDir,
     pid,
-    killProcess: terminateProcessTree
+    // Only a broker that accepted the connection but never answered is known to
+    // still own this PID. An unreachable one may have had its PID reused.
+    killProcess: shutdownResult === "unanswered" ? terminateProcessTree : null
   });
   clearBrokerSession(cwd);
 }

@@ -7,6 +7,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
+import { ensureBrokerSession } from "./lib/broker-lifecycle.mjs";
 import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
@@ -799,6 +800,9 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     });
+    // Start the broker from here: cancelling a job kills its worker's whole process
+    // tree, which on Windows would include a broker the worker had started.
+    await ensureBrokerSession(cwd);
     const { payload } = enqueueBackgroundTask(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;

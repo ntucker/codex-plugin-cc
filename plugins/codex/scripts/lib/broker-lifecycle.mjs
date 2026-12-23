@@ -6,11 +6,18 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { terminateProcessTree } from "./process.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
 const BROKER_STATE_FILE = "broker.json";
+// The broker listens only after its app-server is up, which takes several seconds
+// on Windows.
+const BROKER_START_TIMEOUT_MS = 15000;
+const BROKER_PROBE_TIMEOUT_MS = 1000;
+// The SessionEnd hook is killed after 5 seconds.
+const BROKER_SHUTDOWN_TIMEOUT_MS = 1500;
 
 export function createBrokerSessionDir(prefix = "cxc-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -21,9 +28,9 @@ function connectToEndpoint(endpoint) {
   return net.createConnection({ path: target.path });
 }
 
-export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
+export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000, isAlive = () => true) {
   const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() - start < timeoutMs && isAlive()) {
     const ready = await new Promise((resolve) => {
       const socket = connectToEndpoint(endpoint);
       socket.on("connect", () => {
@@ -40,19 +47,25 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
-  await new Promise((resolve) => {
+/** @returns {Promise<"acknowledged" | "unreachable" | "unanswered">} */
+export async function sendBrokerShutdown(endpoint, timeoutMs = BROKER_SHUTDOWN_TIMEOUT_MS) {
+  return new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
+    let connected = false;
+    const finish = (result) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(connected ? "unanswered" : "unreachable"), timeoutMs);
     socket.setEncoding("utf8");
     socket.on("connect", () => {
+      connected = true;
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
     });
-    socket.on("data", () => {
-      socket.end();
-      resolve();
-    });
-    socket.on("error", resolve);
-    socket.on("close", resolve);
+    socket.on("data", () => finish("acknowledged"));
+    socket.on("error", () => finish("unreachable"));
+    socket.on("close", () => finish("unreachable"));
   });
 }
 
@@ -93,10 +106,7 @@ export function saveBrokerSession(cwd, session) {
 }
 
 export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (fs.existsSync(stateFile)) {
-    fs.unlinkSync(stateFile);
-  }
+  fs.rmSync(resolveBrokerStateFile(cwd), { force: true });
 }
 
 async function isBrokerEndpointReady(endpoint) {
@@ -104,7 +114,7 @@ async function isBrokerEndpointReady(endpoint) {
     return false;
   }
   try {
-    return await waitForBrokerEndpoint(endpoint, 150);
+    return await waitForBrokerEndpoint(endpoint, BROKER_PROBE_TIMEOUT_MS);
   } catch {
     return false;
   }
@@ -121,9 +131,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
       endpoint: existing.endpoint ?? null,
       pidFile: existing.pidFile ?? null,
       logFile: existing.logFile ?? null,
-      sessionDir: existing.sessionDir ?? null,
-      pid: existing.pid ?? null,
-      killProcess: options.killProcess ?? null
+      sessionDir: existing.sessionDir ?? null
     });
     clearBrokerSession(cwd);
   }
@@ -146,15 +154,17 @@ export async function ensureBrokerSession(cwd, options = {}) {
     env: options.env ?? process.env
   });
 
-  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
+  child.on("error", () => {});
+  const isAlive = () => child.exitCode === null && child.signalCode === null;
+  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? BROKER_START_TIMEOUT_MS, isAlive);
   if (!ready) {
     teardownBrokerSession({
       endpoint,
       pidFile,
       logFile,
       sessionDir,
-      pid: child.pid ?? null,
-      killProcess: options.killProcess ?? null
+      pid: isAlive() ? (child.pid ?? null) : null,
+      killProcess: options.killProcess ?? terminateProcessTree
     });
     return null;
   }
@@ -179,12 +189,14 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
     }
   }
 
-  if (pidFile && fs.existsSync(pidFile)) {
-    fs.unlinkSync(pidFile);
-  }
-
-  if (logFile && fs.existsSync(logFile)) {
-    fs.unlinkSync(logFile);
+  for (const file of [pidFile, logFile]) {
+    if (file) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // A process that is still exiting can hold its log open on Windows.
+      }
+    }
   }
 
   if (endpoint) {
