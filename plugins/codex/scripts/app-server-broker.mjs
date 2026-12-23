@@ -17,7 +17,6 @@ const SHUTDOWN_DEADLINE_MS = 5000;
 const STARTUP_DEADLINE_MS = 60 * 1000;
 // A client may leave as soon as it has the final answer, just before the turn completes.
 const ABANDONED_TURN_GRACE_MS = 2000;
-const INTERRUPT_ATTEMPTS = 5;
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -89,37 +88,50 @@ async function main() {
   // and Codex only interrupts the ID it announced in turn/started.
   const runningTurnIds = new Map();
   let turnsCompletedDuringRequest = new Set();
-  const abandonedTurnTimers = new Map();
+  // Turns whose client left, by thread, kept until they end or a new client takes the thread over.
+  const abandonedTurns = new Map();
   const sockets = new Set();
 
   // The client was killed or timed out. Nobody is left to read the turn, so stop it.
-  function abandonTurn({ threadId, turnId }, attempts = INTERRUPT_ATTEMPTS) {
-    if (attempts === 0 || !threadId || !turnId || shutdownPromise) {
+  function abandonTurn({ threadId, turnId }) {
+    if (!threadId || !turnId || shutdownPromise || activeStreamTurn?.threadId === threadId) {
       return;
     }
-    const timer = setTimeout(() => {
-      abandonedTurnTimers.delete(threadId);
-      appClient.request("turn/interrupt", { threadId, turnId: runningTurnIds.get(threadId) ?? turnId }).catch(() => {
-        // On a busy machine Codex may not have announced the running turn yet.
-        abandonTurn({ threadId, turnId }, attempts - 1);
-      });
+    const turn = { threadId, turnId, graceOver: false };
+    turn.timer = setTimeout(() => {
+      turn.graceOver = true;
+      interruptAbandonedTurn(threadId);
     }, ABANDONED_TURN_GRACE_MS);
-    abandonedTurnTimers.set(threadId, timer);
+    abandonedTurns.set(threadId, turn);
   }
 
-  function keepTurn(threadId) {
-    clearTimeout(abandonedTurnTimers.get(threadId));
-    abandonedTurnTimers.delete(threadId);
+  function interruptAbandonedTurn(threadId) {
+    const turn = abandonedTurns.get(threadId);
+    if (!turn?.graceOver) {
+      return;
+    }
+    // Codex refuses this if it has not announced the running turn yet. trackTurn then tries again.
+    appClient
+      .request("turn/interrupt", { threadId, turnId: runningTurnIds.get(threadId) ?? turn.turnId })
+      .catch(() => {});
+  }
+
+  function forgetAbandonedTurn(threadId) {
+    const turn = abandonedTurns.get(threadId) ?? null;
+    clearTimeout(turn?.timer);
+    abandonedTurns.delete(threadId);
+    return turn;
   }
 
   function trackTurn(message) {
     const threadId = message.params?.threadId;
     if (message.method === "turn/started") {
       runningTurnIds.set(threadId, message.params.turn?.id);
+      interruptAbandonedTurn(threadId);
     } else if (message.method === "turn/completed") {
       runningTurnIds.delete(threadId);
       turnsCompletedDuringRequest.add(message.params.turn?.id);
-      keepTurn(threadId);
+      forgetAbandonedTurn(threadId);
     }
   }
 
@@ -128,10 +140,11 @@ async function main() {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
-      abandonTurn(activeStreamTurn);
+      const turn = activeStreamTurn;
       activeStreamSocket = null;
       activeStreamThreadIds = null;
       activeStreamTurn = null;
+      abandonTurn(turn);
     }
   }
 
@@ -184,8 +197,8 @@ async function main() {
     shutdownPromise ??= (async () => {
       clearTimeout(idleTimer);
       // A closed app-server client throws on any further request.
-      for (const threadId of [...abandonedTurnTimers.keys()]) {
-        keepTurn(threadId);
+      for (const threadId of [...abandonedTurns.keys()]) {
+        forgetAbandonedTurn(threadId);
       }
       const deadline = setTimeout(() => {
         try {
@@ -297,9 +310,7 @@ async function main() {
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
         turnsCompletedDuringRequest = new Set();
-        if (isStreaming) {
-          keepTurn(message.params?.threadId);
-        }
+        const takenOver = isStreaming ? forgetAbandonedTurn(message.params?.threadId) : null;
 
         try {
           const result = await appClient.request(message.method, message.params ?? {});
@@ -320,6 +331,9 @@ async function main() {
             activeRequestSocket = null;
           }
         } catch (error) {
+          if (takenOver && !turnsCompletedDuringRequest.has(takenOver.turnId)) {
+            abandonTurn(takenOver);
+          }
           send(socket, {
             id: message.id,
             error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)

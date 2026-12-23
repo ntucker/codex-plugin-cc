@@ -33,7 +33,13 @@ function setUp(behavior, { files = 1 } = {}) {
   for (let index = 0; index < files; index += 1) {
     fs.writeFileSync(path.join(cwd, ["a.txt", "b.txt", "c.txt"][index]), "two\n");
   }
-  const readState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  const readState = () => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+    } catch {
+      return {}; // The fake is writing it.
+    }
+  };
   return { cwd, env: buildEnv(binDir), readState };
 }
 
@@ -114,13 +120,18 @@ for (const command of ["review", "adversarial-review"]) {
     const session = await ensureBrokerSession(cwd, { env });
     assert.ok(session);
     try {
-      const child = spawn(process.execPath, [COMPANION, command], { cwd, env, stdio: ["ignore", "ignore", "pipe"] });
+      const child = spawn(process.execPath, [COMPANION, command], {
+        cwd,
+        env,
+        stdio: ["ignore", "ignore", "pipe"],
+        detached: process.platform !== "win32"
+      });
       let progress = "";
       child.stderr.on("data", (chunk) => (progress += chunk));
       const threadId = await waitFor(() => /Thread ready/.test(progress) && readState().nextTurnId > 1);
       assert.ok(threadId, progress);
 
-      terminateProcessTree(child.pid);
+      assert.equal(terminateProcessTree(child.pid).delivered, true);
 
       // The slow turn finishes by itself after 5 s, so this has to come from the broker.
       assert.equal(await waitFor(() => /^turn_1(_running)?$/.test(readState().lastInterrupt?.turnId), 4500), true);
@@ -136,7 +147,43 @@ test("a blocked adversarial review still counts when its prompt held the diff", 
     const result = run(process.execPath, [COMPANION, "adversarial-review"], { cwd, env });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /^Limited review:/);
+
+    const json = run(process.execPath, [COMPANION, "adversarial-review", "--json"], { cwd, env });
+    assert.equal(JSON.parse(json.stdout).limitedReason, "sandbox setup failed");
   } finally {
+    await shutDown(cwd);
+  }
+});
+
+test("a blocked adversarial review fails when the prompt left out a large new file", async () => {
+  const { cwd, env } = setUp("commands-blocked", { files: 0 });
+  fs.writeFileSync(path.join(cwd, "big.js"), "// line\n".repeat(4000));
+  try {
+    const result = run(process.execPath, [COMPANION, "adversarial-review"], { cwd, env });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /^Review blocked:/);
+  } finally {
+    await shutDown(cwd);
+  }
+});
+
+test("a client that resumes an abandoned thread keeps its turn", async () => {
+  const { cwd, env, readState } = setUp("interruptible-slow-task");
+  const session = await ensureBrokerSession(cwd, { env });
+  const first = connect(session.endpoint);
+  const second = connect(session.endpoint);
+  try {
+    const { result } = await first.send("thread/start", { cwd });
+    await first.send("review/start", { threadId: result.thread.id, target: { type: "uncommittedChanges" } });
+    first.socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const reply = await second.send("turn/start", { threadId: result.thread.id, input: [{ type: "text", text: "hi" }] });
+    assert.ok(reply.result, JSON.stringify(reply));
+
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    assert.equal(readState().lastInterrupt, null);
+  } finally {
+    second.socket.destroy();
     await shutDown(cwd);
   }
 });
