@@ -156,7 +156,11 @@ async function main() {
     return shutdownPromise;
   }
 
-  appClient.setNotificationHandler(routeNotification);
+  appClient.setNotificationHandler((message) => {
+    // A turn can outlive the client that started it: a working app-server is not idle.
+    armIdleTimer();
+    routeNotification(message);
+  });
 
   const server = net.createServer((socket) => {
     sockets.add(socket);

@@ -156,3 +156,22 @@ test("a broker whose app-server dies exits", { skip: process.platform !== "win32
 
   assert.equal(await waitFor(() => !isAlive(session.pid)), true);
 });
+
+test("a broker whose app-server is still reporting work does not idle out", async () => {
+  const cwd = makeTempDir();
+  const env = brokerEnv(1500);
+  const binDir = env.PATH.split(path.delimiter)[0];
+  fs.appendFileSync(
+    path.join(binDir, "codex"),
+    `\nif (process.argv.includes("app-server")) setInterval(() => process.stdout.write('{"method":"test/progress","params":{}}\\n'), 300);\n`
+  );
+  const session = await ensureBrokerSession(cwd, { env });
+  assert.ok(session);
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    assert.equal(isAlive(session.pid), true);
+  } finally {
+    await sendBrokerShutdown(session.endpoint);
+  }
+});
