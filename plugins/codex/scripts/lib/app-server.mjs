@@ -206,6 +206,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(error);
     });
 
+    // Writing to a Codex that just died fails here. Its exit event reports the failure.
+    this.proc.stdin.on("error", () => {});
+
     this.proc.on("exit", (code, signal) => {
       const stderr = this.stderr.trim();
       const detail =
