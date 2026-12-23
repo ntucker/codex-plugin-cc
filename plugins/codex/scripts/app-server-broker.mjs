@@ -15,6 +15,8 @@ const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const SHUTDOWN_DEADLINE_MS = 5000;
 const STARTUP_DEADLINE_MS = 60 * 1000;
+// A client may leave as soon as it has the final answer, just before the turn completes.
+const ABANDONED_TURN_GRACE_MS = 2000;
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -25,6 +27,10 @@ function buildStreamThreadIds(method, params, result) {
     threadIds.add(result.reviewThreadId);
   }
   return threadIds;
+}
+
+function buildStreamTurn(params, result) {
+  return { threadId: result?.reviewThreadId ?? params?.threadId ?? null, turnId: result?.turn?.id ?? null };
 }
 
 function buildJsonRpcError(code, message, data) {
@@ -77,15 +83,31 @@ async function main() {
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  let activeStreamTurn = null;
+  const abandonedTurnTimers = new Map();
   const sockets = new Set();
+
+  // The client was killed or timed out. Nobody is left to read the turn, so stop it.
+  function abandonTurn({ threadId, turnId }) {
+    if (!threadId || !turnId) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      abandonedTurnTimers.delete(turnId);
+      appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+    }, ABANDONED_TURN_GRACE_MS);
+    abandonedTurnTimers.set(turnId, timer);
+  }
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
+      abandonTurn(activeStreamTurn);
       activeStreamSocket = null;
       activeStreamThreadIds = null;
+      activeStreamTurn = null;
     }
   }
 
@@ -100,6 +122,7 @@ async function main() {
       if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
         activeStreamSocket = null;
         activeStreamThreadIds = null;
+        activeStreamTurn = null;
         if (activeRequestSocket === target) {
           activeRequestSocket = null;
         }
@@ -159,6 +182,11 @@ async function main() {
   appClient.setNotificationHandler((message) => {
     // A turn can outlive the client that started it: a working app-server is not idle.
     armIdleTimer();
+    if (message.method === "turn/completed") {
+      const turnId = message.params?.turn?.id;
+      clearTimeout(abandonedTurnTimers.get(turnId));
+      abandonedTurnTimers.delete(turnId);
+    }
     routeNotification(message);
   });
 
@@ -249,8 +277,14 @@ async function main() {
           const result = await appClient.request(message.method, message.params ?? {});
           send(socket, { id: message.id, result });
           if (isStreaming) {
-            activeStreamSocket = socket;
-            activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+            const turn = buildStreamTurn(message.params, result);
+            if (sockets.has(socket)) {
+              activeStreamSocket = socket;
+              activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+              activeStreamTurn = turn;
+            } else {
+              abandonTurn(turn);
+            }
           }
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;

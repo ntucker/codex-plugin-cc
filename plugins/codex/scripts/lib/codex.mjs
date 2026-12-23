@@ -641,6 +641,19 @@ async function withAppServer(cwd, fn) {
   }
 }
 
+/**
+ * Explains why a reviewer could not inspect anything, or returns null if it could.
+ * Codex still finishes the turn, often with "no findings", when its sandbox never starts.
+ */
+export function describeBlockedReview(commandExecutions) {
+  // Codex reports exit code -1, or none, for a command it could not start.
+  const started = (item) => item.status === "completed" || (item.exitCode != null && item.exitCode !== -1);
+  if (commandExecutions.length === 0 || commandExecutions.some(started)) {
+    return null;
+  }
+  return shorten(commandExecutions.at(-1).aggregatedOutput, 400) || "Codex reported no reason.";
+}
+
 async function withDirectAppServer(cwd, fn) {
   const client = await CodexAppServerClient.connect(cwd, { disableBroker: true });
   try {
@@ -865,6 +878,11 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   });
 }
 
+// The shared broker is running another turn, or is gone. Neither says anything about the login.
+function isBrokerUnavailable(error) {
+  return error?.rpcCode === BROKER_BUSY_RPC_CODE || error?.code === "ENOENT" || error?.code === "ECONNREFUSED";
+}
+
 async function getCodexAuthStatusFromClient(client, cwd) {
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
@@ -875,6 +893,9 @@ async function getCodexAuthStatusFromClient(client, cwd) {
 
     return buildAppServerAuthStatus(accountResponse, configResponse);
   } catch (error) {
+    if (isBrokerUnavailable(error)) {
+      throw error;
+    }
     return buildAuthStatus({
       loggedIn: false,
       detail: error instanceof Error ? error.message : String(error),
@@ -938,12 +959,21 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 
   let client = null;
-  try {
-    client = await CodexAppServerClient.connect(cwd, {
-      env: options.env,
-      reuseExistingBroker: true
-    });
+  const readStatus = async (connectOptions) => {
+    client = await CodexAppServerClient.connect(cwd, { env: options.env, ...connectOptions });
     return await getCodexAuthStatusFromClient(client, cwd);
+  };
+  try {
+    try {
+      return await readStatus({ reuseExistingBroker: true });
+    } catch (error) {
+      if (!isBrokerUnavailable(error)) {
+        throw error;
+      }
+      await client?.close().catch(() => {});
+      client = null;
+      return await readStatus({ disableBroker: true });
+    }
   } catch (error) {
     return buildAuthStatus({
       loggedIn: false,
@@ -1050,7 +1080,8 @@ export async function runAppServerReview(cwd, options = {}) {
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,
-      stderr: cleanCodexStderr(client.stderr)
+      stderr: cleanCodexStderr(client.stderr),
+      commandExecutions: turnState.commandExecutions
     };
   });
 }

@@ -11,6 +11,7 @@ import { ensureBrokerSession } from "./lib/broker-lifecycle.mjs";
 import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
+    describeBlockedReview,
     findLatestTaskThread,
     getCodexAuthStatus,
     getCodexAvailability,
@@ -356,6 +357,22 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+// A reviewer that could not run a single command has read nothing, so its verdict means nothing.
+function failIfBlocked(execution, commandExecutions) {
+  const blockedReason = describeBlockedReview(commandExecutions);
+  if (!blockedReason) {
+    return execution;
+  }
+  const notice = "Review blocked: Codex could not run any command, so it read no files. Ignore any verdict below.";
+  return {
+    ...execution,
+    exitStatus: 1,
+    payload: { ...execution.payload, blockedReason },
+    rendered: `${notice}\n\nReason: ${blockedReason}\n\n${execution.rendered}`,
+    summary: notice
+  };
+}
+
 async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -394,7 +411,7 @@ async function executeReviewRun(request) {
       { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
     );
 
-    return {
+    return failIfBlocked({
       exitStatus: result.status,
       threadId: result.threadId,
       turnId: result.turnId,
@@ -404,7 +421,7 @@ async function executeReviewRun(request) {
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label
-    };
+    }, result.commandExecutions);
   }
 
   const context = collectReviewContext(request.cwd, target);
@@ -441,7 +458,7 @@ async function executeReviewRun(request) {
     reasoningSummary: result.reasoningSummary
   };
 
-  return {
+  return failIfBlocked({
     exitStatus: result.status,
     threadId: result.threadId,
     turnId: result.turnId,
@@ -455,7 +472,7 @@ async function executeReviewRun(request) {
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
-  };
+  }, result.commandExecutions);
 }
 
 

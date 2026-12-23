@@ -180,6 +180,19 @@ function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
   }, delayMs);
 }
 
+function commandItems(turnId) {
+  const command = (id, exitCode, aggregatedOutput) => ({
+    completed: { type: "commandExecution", id: id + turnId, command: "git diff", status: exitCode === 0 ? "completed" : "failed", exitCode, aggregatedOutput }
+  });
+  if (BEHAVIOR === "commands-blocked") {
+    return [command("cmd_a_", -1, "sandbox setup failed"), command("cmd_b_", -1, "sandbox setup failed")];
+  }
+  if (BEHAVIOR === "commands-mixed") {
+    return [command("cmd_a_", -1, "sandbox setup failed"), command("cmd_b_", 1, "")];
+  }
+  return [];
+}
+
 function nativeReviewText(target) {
   if (target.type === "baseBranch") {
     return "Reviewed changes against " + target.branch + ".\\nNo material issues found.";
@@ -413,10 +426,15 @@ rl.on("line", (line) => {
         }
         const turnId = nextTurnId(state);
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
+        if (BEHAVIOR === "interruptible-slow-task") {
+          interruptibleTurns.set(turnId, { threadId: reviewThread.id, timer: null });
+          break;
+        }
         emitTurnCompleted(reviewThread.id, turnId, [
           {
             started: { type: "enteredReviewMode", id: turnId, review: "current changes" }
           },
+          ...commandItems(turnId),
           ...(BEHAVIOR === "with-reasoning"
             ? [
                 {
@@ -580,6 +598,7 @@ rl.on("line", (line) => {
               }
             ]
             : []),
+          ...commandItems(turnId),
           {
             completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
           }
