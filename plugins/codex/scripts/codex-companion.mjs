@@ -357,11 +357,15 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
-// A reviewer that could not run a single command has read nothing, so its verdict means nothing.
-function failIfBlocked(execution, commandExecutions) {
+// A reviewer that could not run a single command has read nothing beyond its prompt.
+function failIfBlocked(execution, commandExecutions, { diffInPrompt = false } = {}) {
   const blockedReason = describeBlockedReview(commandExecutions);
   if (!blockedReason) {
     return execution;
+  }
+  if (diffInPrompt) {
+    const notice = "Limited review: Codex could not run any command, so it saw the diff but not the code around it.";
+    return { ...execution, rendered: `${notice}\n\nReason: ${blockedReason}\n\n${execution.rendered}` };
   }
   const notice = "Review blocked: Codex could not run any command, so it read no files. Ignore any verdict below.";
   return {
@@ -472,7 +476,7 @@ async function executeReviewRun(request) {
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
-  }, result.commandExecutions);
+  }, result.commandExecutions, { diffInPrompt: context.inputMode === "inline-diff" });
 }
 
 

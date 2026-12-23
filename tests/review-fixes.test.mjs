@@ -21,7 +21,7 @@ import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMPANION = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
 
-function setUp(behavior) {
+function setUp(behavior, { files = 1 } = {}) {
   const binDir = makeTempDir();
   installFakeCodex(binDir, behavior);
   const cwd = makeTempDir();
@@ -29,7 +29,10 @@ function setUp(behavior) {
   fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
   run("git", ["add", "."], { cwd });
   run("git", ["commit", "-m", "init"], { cwd });
-  fs.writeFileSync(path.join(cwd, "a.txt"), "two\n");
+  // The adversarial prompt holds the diff of up to two files. With more, Codex has to read it.
+  for (let index = 0; index < files; index += 1) {
+    fs.writeFileSync(path.join(cwd, ["a.txt", "b.txt", "c.txt"][index]), "two\n");
+  }
   const readState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
   return { cwd, env: buildEnv(binDir), readState };
 }
@@ -79,7 +82,7 @@ function connect(endpoint) {
 
 for (const command of ["review", "adversarial-review"]) {
   test(`${command} fails when Codex could not run any command`, async () => {
-    const { cwd, env } = setUp("commands-blocked");
+    const { cwd, env } = setUp("commands-blocked", { files: 3 });
     try {
       const result = run(process.execPath, [COMPANION, command], { cwd, env });
       assert.equal(result.status, 1, result.stderr);
@@ -88,6 +91,8 @@ for (const command of ["review", "adversarial-review"]) {
 
       const json = run(process.execPath, [COMPANION, "status", "--all", "--json"], { cwd, env });
       assert.match(json.stdout, /"status": "failed"/);
+      const stored = run(process.execPath, [COMPANION, "result"], { cwd, env });
+      assert.match(stored.stdout, /^Review blocked:/);
     } finally {
       await shutDown(cwd);
     }
@@ -118,12 +123,53 @@ for (const command of ["review", "adversarial-review"]) {
       terminateProcessTree(child.pid);
 
       // The slow turn finishes by itself after 5 s, so this has to come from the broker.
-      assert.equal(await waitFor(() => readState().lastInterrupt?.turnId === "turn_1", 4500), true);
+      assert.equal(await waitFor(() => /^turn_1(_running)?$/.test(readState().lastInterrupt?.turnId), 4500), true);
     } finally {
       await shutDown(cwd);
     }
   });
 }
+
+test("a blocked adversarial review still counts when its prompt held the diff", async () => {
+  const { cwd, env } = setUp("commands-blocked");
+  try {
+    const result = run(process.execPath, [COMPANION, "adversarial-review"], { cwd, env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^Limited review:/);
+  } finally {
+    await shutDown(cwd);
+  }
+});
+
+test("a client that leaves before review/start replies has its turn interrupted", async () => {
+  const { cwd, env, readState } = setUp("interruptible-late-reply");
+  const session = await ensureBrokerSession(cwd, { env });
+  try {
+    const client = connect(session.endpoint);
+    const { result } = await client.send("thread/start", { cwd });
+    client.send("review/start", { threadId: result.thread.id, target: { type: "uncommittedChanges" } });
+    await waitFor(() => readState().nextTurnId > 1);
+    client.socket.destroy();
+
+    assert.equal(await waitFor(() => readState().lastInterrupt?.turnId === "turn_1_running", 8000), true);
+  } finally {
+    await shutDown(cwd);
+  }
+});
+
+test("a broker shut down while a turn waits to be interrupted cleans up", async () => {
+  const { cwd, env } = setUp("interruptible-slow-task");
+  const session = await ensureBrokerSession(cwd, { env });
+  const client = connect(session.endpoint);
+  const { result } = await client.send("thread/start", { cwd });
+  await client.send("review/start", { threadId: result.thread.id, target: { type: "uncommittedChanges" } });
+  client.socket.destroy();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  assert.equal(await sendBrokerShutdown(session.endpoint), "acknowledged");
+  assert.equal(await waitFor(() => !fs.existsSync(session.sessionDir)), true);
+  assert.equal(loadBrokerSession(cwd), null);
+});
 
 test("setup reports the login while the shared broker is busy", async () => {
   const { cwd, env } = setUp("interruptible-slow-task");

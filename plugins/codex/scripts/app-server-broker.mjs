@@ -84,19 +84,39 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   let activeStreamTurn = null;
+  // A native review runs under a different turn ID from the one review/start returns,
+  // and Codex only interrupts the ID it announced in turn/started.
+  const runningTurnIds = new Map();
+  let turnsCompletedDuringRequest = new Set();
   const abandonedTurnTimers = new Map();
   const sockets = new Set();
 
   // The client was killed or timed out. Nobody is left to read the turn, so stop it.
   function abandonTurn({ threadId, turnId }) {
-    if (!threadId || !turnId) {
+    if (!threadId || !turnId || shutdownPromise) {
       return;
     }
     const timer = setTimeout(() => {
-      abandonedTurnTimers.delete(turnId);
-      appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+      abandonedTurnTimers.delete(threadId);
+      appClient.request("turn/interrupt", { threadId, turnId: runningTurnIds.get(threadId) ?? turnId }).catch(() => {});
     }, ABANDONED_TURN_GRACE_MS);
-    abandonedTurnTimers.set(turnId, timer);
+    abandonedTurnTimers.set(threadId, timer);
+  }
+
+  function keepTurn(threadId) {
+    clearTimeout(abandonedTurnTimers.get(threadId));
+    abandonedTurnTimers.delete(threadId);
+  }
+
+  function trackTurn(message) {
+    const threadId = message.params?.threadId;
+    if (message.method === "turn/started") {
+      runningTurnIds.set(threadId, message.params.turn?.id);
+    } else if (message.method === "turn/completed") {
+      runningTurnIds.delete(threadId);
+      turnsCompletedDuringRequest.add(message.params.turn?.id);
+      keepTurn(threadId);
+    }
   }
 
   function clearSocketOwnership(socket) {
@@ -159,6 +179,10 @@ async function main() {
   function shutdown(server) {
     shutdownPromise ??= (async () => {
       clearTimeout(idleTimer);
+      // A closed app-server client throws on any further request.
+      for (const threadId of [...abandonedTurnTimers.keys()]) {
+        keepTurn(threadId);
+      }
       const deadline = setTimeout(() => {
         try {
           terminateProcessTree(appClient.proc?.pid ?? Number.NaN);
@@ -182,11 +206,7 @@ async function main() {
   appClient.setNotificationHandler((message) => {
     // A turn can outlive the client that started it: a working app-server is not idle.
     armIdleTimer();
-    if (message.method === "turn/completed") {
-      const turnId = message.params?.turn?.id;
-      clearTimeout(abandonedTurnTimers.get(turnId));
-      abandonedTurnTimers.delete(turnId);
-    }
+    trackTurn(message);
     routeNotification(message);
   });
 
@@ -272,13 +292,19 @@ async function main() {
 
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
+        turnsCompletedDuringRequest = new Set();
+        if (isStreaming) {
+          keepTurn(message.params?.threadId);
+        }
 
         try {
           const result = await appClient.request(message.method, message.params ?? {});
           send(socket, { id: message.id, result });
           if (isStreaming) {
             const turn = buildStreamTurn(message.params, result);
-            if (sockets.has(socket)) {
+            if (turnsCompletedDuringRequest.has(turn.turnId)) {
+              // Both arrived in one read, and the client already has the completion.
+            } else if (sockets.has(socket)) {
               activeStreamSocket = socket;
               activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
               activeStreamTurn = turn;

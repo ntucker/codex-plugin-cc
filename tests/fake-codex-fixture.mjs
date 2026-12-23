@@ -425,11 +425,18 @@ rl.on("line", (line) => {
           send({ method: "thread/started", params: { thread: { id: reviewThread.id } } });
         }
         const turnId = nextTurnId(state);
-        send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
-        if (BEHAVIOR === "interruptible-slow-task") {
-          interruptibleTurns.set(turnId, { threadId: reviewThread.id, timer: null });
+        const reply = () => send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-late-reply") {
+          // Real Codex runs a native review under a turn ID other than the one it returns.
+          const runningTurnId = turnId + "_running";
+          interruptibleTurns.set(runningTurnId, { threadId: reviewThread.id, timer: null });
+          setTimeout(() => {
+            reply();
+            send({ method: "turn/started", params: { threadId: reviewThread.id, turn: buildTurn(runningTurnId) } });
+          }, BEHAVIOR === "interruptible-late-reply" ? 1000 : 0);
           break;
         }
+        reply();
         emitTurnCompleted(reviewThread.id, turnId, [
           {
             started: { type: "enteredReviewMode", id: turnId, review: "current changes" }
@@ -628,6 +635,9 @@ rl.on("line", (line) => {
 	      }
 
 	      case "turn/interrupt": {
+	        if (interruptibleTurns.size > 0 && !interruptibleTurns.has(message.params.turnId)) {
+	          throw new Error("expected active turn id " + message.params.turnId + " but found " + [...interruptibleTurns.keys()][0]);
+	        }
 	        state.lastInterrupt = {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
