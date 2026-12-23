@@ -426,13 +426,15 @@ rl.on("line", (line) => {
         }
         const turnId = nextTurnId(state);
         const reply = () => send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
-        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-late-reply") {
+        if (["interruptible-slow-task", "interruptible-late-reply", "interruptible-late-start"].includes(BEHAVIOR)) {
           // Real Codex runs a native review under a turn ID other than the one it returns.
           const runningTurnId = turnId + "_running";
           interruptibleTurns.set(runningTurnId, { threadId: reviewThread.id, timer: null });
           setTimeout(() => {
             reply();
-            send({ method: "turn/started", params: { threadId: reviewThread.id, turn: buildTurn(runningTurnId) } });
+            setTimeout(() => {
+              send({ method: "turn/started", params: { threadId: reviewThread.id, turn: buildTurn(runningTurnId) } });
+            }, BEHAVIOR === "interruptible-late-start" ? 3000 : 0);
           }, BEHAVIOR === "interruptible-late-reply" ? 1000 : 0);
           break;
         }

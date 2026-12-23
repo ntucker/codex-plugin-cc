@@ -17,6 +17,7 @@ const SHUTDOWN_DEADLINE_MS = 5000;
 const STARTUP_DEADLINE_MS = 60 * 1000;
 // A client may leave as soon as it has the final answer, just before the turn completes.
 const ABANDONED_TURN_GRACE_MS = 2000;
+const INTERRUPT_ATTEMPTS = 5;
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -92,13 +93,16 @@ async function main() {
   const sockets = new Set();
 
   // The client was killed or timed out. Nobody is left to read the turn, so stop it.
-  function abandonTurn({ threadId, turnId }) {
-    if (!threadId || !turnId || shutdownPromise) {
+  function abandonTurn({ threadId, turnId }, attempts = INTERRUPT_ATTEMPTS) {
+    if (attempts === 0 || !threadId || !turnId || shutdownPromise) {
       return;
     }
     const timer = setTimeout(() => {
       abandonedTurnTimers.delete(threadId);
-      appClient.request("turn/interrupt", { threadId, turnId: runningTurnIds.get(threadId) ?? turnId }).catch(() => {});
+      appClient.request("turn/interrupt", { threadId, turnId: runningTurnIds.get(threadId) ?? turnId }).catch(() => {
+        // On a busy machine Codex may not have announced the running turn yet.
+        abandonTurn({ threadId, turnId }, attempts - 1);
+      });
     }, ABANDONED_TURN_GRACE_MS);
     abandonedTurnTimers.set(threadId, timer);
   }

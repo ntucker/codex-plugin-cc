@@ -141,8 +141,11 @@ test("a blocked adversarial review still counts when its prompt held the diff", 
   }
 });
 
-test("a client that leaves before review/start replies has its turn interrupted", async () => {
-  const { cwd, env, readState } = setUp("interruptible-late-reply");
+for (const [moment, behavior] of [
+  ["before review/start replies", "interruptible-late-reply"],
+  ["well before Codex announces the running turn", "interruptible-late-start"]
+]) test(`a client that leaves ${moment} has its turn interrupted`, async () => {
+  const { cwd, env, readState } = setUp(behavior);
   const session = await ensureBrokerSession(cwd, { env });
   try {
     const client = connect(session.endpoint);
